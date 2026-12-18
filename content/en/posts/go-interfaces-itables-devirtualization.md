@@ -1,12 +1,12 @@
 ---
 title: "Go Interfaces Under the Hood: iTables, iface, eface, and Devirtualization"
 subtitle: "Interface Layout and Dynamic Dispatch"
-date: 2026-06-15
+date: 2026-11-22
 author: "@SilentGopher"
 description: "An internal look at Go interfaces, including iface, eface, method tables, dynamic dispatch, and the compiler optimizations behind devirtualization."
 image: "/images/posts/go-interfaces-itables-devirtualization/cover.svg"
 tags: ["Go", "Go Runtime", "Interfaces", "Compiler", "Performance", "Assembly"]
-draft: true
+draft: false
 ---
 
 > Interfaces make code flexible. The runtime and compiler pay the bill unless they can prove they do not have to.
@@ -17,8 +17,8 @@ Go interfaces are one of the language's best design choices. They let APIs depen
 
 This article is the third part of the series:
 
-- [Part 1: Stack vs Heap, Escape Analysis, and Assembly](/posts/go-memory-escape-analysis)
-- [Part 2: Inside the GMP Scheduler](/posts/go-scheduler-gmp)
+- [Part 1: Stack vs Heap, Escape Analysis, and Assembly](/en/posts/go-memory-escape-analysis)
+- [Part 2: Inside the GMP Scheduler](/en/posts/go-scheduler-gmp)
 
 We will focus on three questions:
 
@@ -40,7 +40,11 @@ Conceptually, an empty interface needs two things:
 1. a pointer to type metadata,
 2. a pointer to the underlying data.
 
+That second word does not always imply an allocation: depending on the type, it may directly hold a pointer-shaped value or point to storage for the value.
+
 A non-empty interface needs one more layer: method resolution data. In practice, that means a pointer to metadata describing both the concrete type and how it satisfies the target interface.
+
+As with `eface`, the data word does not necessarily mean a separate box was allocated; its representation depends on the concrete type.
 
 You should never depend on runtime internal structs in production code. But for learning purposes, it is useful to mirror the shape with `unsafe`.
 
@@ -143,11 +147,7 @@ At the source level, `shape.Area()` looks like a normal method call. Internally,
 
 With a concrete value, the compiler can emit a direct call or inline the method if profitable.
 
-With an interface value, the runtime needs to:
-
-1. identify the concrete type behind the interface,
-2. find the correct method implementation through the interface metadata,
-3. perform the call using that resolved target.
+An interface value already carries the metadata needed for dispatch. For a non-empty interface, its `itab` contains method pointers; the indirect call uses the relevant entry rather than looking up the global `itab` table on every call. If the compiler can prove the concrete type, it may devirtualize the call.
 
 That dynamic dispatch cost is usually tiny, but in hot loops it is measurable.
 
@@ -155,7 +155,7 @@ That dynamic dispatch cost is usually tiny, but in hot loops it is measurable.
 
 ## Comparing Direct Calls vs Interface Calls
 
-Create a small benchmark file:
+Save this example in a `_test.go` file in a Go package:
 
 ```go
 package main
@@ -172,6 +172,9 @@ func (calculator) Add(a, b int) int {
 	return a + b
 }
 
+var benchmarkAdder Adder = calculator{}
+var benchmarkResult int
+
 func addDirect(c calculator, a, b int) int {
 	return c.Add(a, b)
 }
@@ -182,20 +185,15 @@ func addInterface(a Adder, x, y int) int {
 
 func BenchmarkDirectCall(b *testing.B) {
 	c := calculator{}
-	var result int
 	for i := 0; i < b.N; i++ {
-		result = addDirect(c, i, i)
+		benchmarkResult = addDirect(c, i, i)
 	}
-	_ = result
 }
 
 func BenchmarkInterfaceCall(b *testing.B) {
-	var a Adder = calculator{}
-	var result int
 	for i := 0; i < b.N; i++ {
-		result = addInterface(a, i, i)
+		benchmarkResult = addInterface(benchmarkAdder, i, i)
 	}
-	_ = result
 }
 ```
 
@@ -205,9 +203,7 @@ Run:
 go test -bench=. -benchmem
 ```
 
-What you usually see is not a dramatic difference in allocations, but a small throughput difference due to dynamic dispatch and the compiler's reduced optimization freedom.
-
-The important lesson is not "never use interfaces." The lesson is that abstraction has a representation, and representation has a cost model.
+There is no universal result: it depends on the architecture, Go version, and optimizations applied. The package-level interface and observable result help prevent devirtualization and dead-code elimination in this example; still inspect the generated assembly for the toolchain being measured before attributing a difference to dispatch.
 
 ---
 
@@ -314,36 +310,6 @@ That is how you stay idiomatic without becoming naive.
 
 ---
 
-## Illustration Brief for the Design Pass
-
-### 1. `eface` vs `iface` Memory Layout
-
-Draw two side-by-side boxes. The `eface` box should contain `type pointer` and `data pointer`. The `iface` box should contain `itab pointer` and `data pointer`. Add a caption explaining that the method table indirection exists only for non-empty interfaces.
-
-### 2. Dynamic Dispatch Flow
-
-Create a left-to-right flow:
-
-`interface value -> itab lookup -> concrete method address -> method call`
-
-Under it, add a second shorter flow for concrete calls:
-
-`concrete value -> direct call`
-
-The diagram should make the extra step visually obvious.
-
-### 3. Devirtualization Split View
-
-Left panel: an interface call that remains indirect because multiple concrete implementations are possible.
-
-Right panel: a compiler-proven single target that becomes a direct call. Add a small note that direct calls unlock later optimizations like inlining.
-
-### 4. Interface Cost Map
-
-Use a simple architecture map showing where interface abstraction is cheap and desirable, such as package boundaries and test seams, versus where it deserves scrutiny, such as tight loops, serialization pipelines, and frequently invoked adapters.
-
----
-
 ## Closing Thought
 
 Interfaces are not slow. Unexamined assumptions about interfaces are slow.
@@ -356,5 +322,5 @@ That is the broader lesson of the entire series: Go's simplicity on the surface 
 
 ## Series Navigation
 
-- [Series Index](/posts/go-runtime-series-index)
-- Previous: [Part 2 - Concurrency in Go: The Internal Anatomy of the GMP Scheduler](/posts/go-scheduler-gmp)
+- [Series Index](/en/posts/go-runtime-series-index)
+- Previous: [Part 2 - Concurrency in Go: The Internal Anatomy of the GMP Scheduler](/en/posts/go-scheduler-gmp)

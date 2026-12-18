@@ -1,12 +1,12 @@
 ---
 title: "Concurrency in Go: The Internal Anatomy of the GMP Scheduler"
 subtitle: "G, M, P, Work Stealing, Syscalls, Preemption"
-date: 2026-06-13
+date: 2026-09-05
 author: "@SilentGopher"
 description: "A deep dive into Go's scheduler internals: the G, M, and P structures, work stealing, syscall handoff, netpolling, and the evolution from cooperative to asynchronous preemption."
 image: "/images/posts/go-scheduler-gmp/cover.svg"
 tags: ["Go", "Go Runtime", "Concurrency", "Scheduler", "Performance", "GMP"]
-draft: true
+draft: false
 ---
 
 > Goroutines are cheap, but they are not magic. They are the product of a scheduler that works very hard to make concurrency look simple.
@@ -209,7 +209,7 @@ The rough idea is:
 
 That handoff is essential for concurrency under mixed CPU and I/O workloads.
 
-Here is a small example that mixes CPU work with blocking I/O-like behavior using `time.Sleep` as a stand-in for waiting:
+This example combines CPU-bound work with a goroutine that sleeps. `time.Sleep` parks the goroutine in the runtime; it is not a blocking syscall and does not demonstrate the `P` handoff described above. It does show that this wait does not prevent another goroutine from executing Go code with `GOMAXPROCS(1)`.
 
 ```go
 package main
@@ -221,8 +221,10 @@ import (
 	"time"
 )
 
-func busy(wg *sync.WaitGroup) {
+func busy(wg *sync.WaitGroup, started <-chan struct{}) {
 	defer wg.Done()
+	<-started
+
 	var total uint64
 	for i := 0; i < 100_000_000; i++ {
 		total += uint64(i)
@@ -232,8 +234,9 @@ func busy(wg *sync.WaitGroup) {
 	}
 }
 
-func sleepy(wg *sync.WaitGroup) {
+func sleepy(wg *sync.WaitGroup, started chan<- struct{}) {
 	defer wg.Done()
+	close(started)
 	time.Sleep(2 * time.Second)
 }
 
@@ -242,18 +245,17 @@ func main() {
 
 	var wg sync.WaitGroup
 	wg.Add(2)
+	started := make(chan struct{})
 
-	go busy(&wg)
-	go sleepy(&wg)
+	go busy(&wg, started)
+	go sleepy(&wg, started)
 
 	wg.Wait()
 	fmt.Println("finished")
 }
 ```
 
-This example is intentionally simple, but it helps establish the scheduler question you should always ask: **does a blocked goroutine also block the ability of other goroutines to execute Go code?**
-
-With proper `P` handoff, the answer is often no.
+There is no syscall handoff in this example: when the timer expires, the goroutine becomes runnable again. While it sleeps, the `P` remains available to run `busy`.
 
 ---
 
@@ -381,418 +383,10 @@ And just as important: do not treat scheduler internals as an excuse to outsmart
 
 ---
 
-## Illustration Brief for the Designer
-
-### 1. The GMP Triangle
-
-Draw three large labeled nodes:
-
-- `G`: goroutine, stack, state,
-- `M`: OS thread,
-- `P`: scheduler resource / execution token.
-
-Use arrows to show that an `M` must own a `P` to execute a `G`.
-
-### 2. Local Queues and Work Stealing
-
-Show four `P`s, each with a small local queue of goroutines. One `P` should be empty and stealing half the runnable work from another queue. Include a smaller global queue off to the side, but visually de-emphasize it.
-
-### 3. Blocking Syscall Handoff
-
-Create a timeline:
-
-1. `G` runs on `M1` with `P1`,
-2. `G` enters blocking syscall,
-3. `P1` detaches,
-4. `M2` picks up `P1` and runs another goroutine.
-
-The point of the image is to show that the blocked thread is not allowed to strand the scheduler resource.
-
-### 4. Cooperative vs Asynchronous Preemption
-
-Use a side-by-side panel.
-
-- Left: long loop continues until a safe point.
-- Right: runtime interrupts long-running execution asynchronously.
-
-The visual emphasis should be fairness and scheduler responsiveness, not low-level signal mechanics.
-
-### 5. Netpoll Reinsertion
-
-Show goroutines waiting on sockets in a poller box, then becoming runnable again and re-entering a `P` run queue. This should feel like a wake-up path back into scheduling.
-
----
-
 ## Closing
 
 The GMP scheduler is the reason Go can make concurrency feel simple without making the runtime simplistic.
 
 Once you understand G, M, and P as separate roles, several runtime behaviors stop feeling magical: work stealing, syscall handoff, poller wakeups, and preemption all become coherent pieces of the same system.
 
-In Part 3, we will move from scheduling to dispatch: how Go represents interfaces in memory, how method tables drive dynamic calls, and when the compiler can eliminate the dynamic dispatch entirely.---
-title: "Go Concurrency Under the Hood: Inside the GMP Scheduler"
-subtitle: "G, M, P, Work Stealing, and Preemption"
-date: 2026-06-14
-author: "@SilentGopher"
-description: "A practical deep dive into Go's runtime scheduler, including G, M, P, work stealing, blocking syscalls, and asynchronous preemption."
-tags: ["Go", "Go Runtime", "Concurrency", "Scheduler", "Performance", "GMP"]
-draft: false
----
-
-> Goroutines are cheap because the runtime works hard to make them cheap.
-
-<!--more-->
-
-Go's concurrency story is often summarized with a slogan: "goroutines are lightweight threads." That is useful for a beginner, but technically incomplete. Goroutines are not threads. They are scheduled units of work managed by the runtime, multiplexed onto a smaller set of operating system threads through the GMP scheduler.
-
-This article is the second part of the series:
-
-- [Part 1: Stack vs Heap, Escape Analysis, and Assembly](/posts/go-memory-escape-analysis)
-- [Part 3: iTables, iface, eface, and Devirtualization](/posts/go-interfaces-itables-devirtualization)
-
-We will focus on the scheduler's real moving parts: the `G`, `M`, and `P` structures; local and global run queues; work stealing; what happens during blocking syscalls; and why asynchronous preemption changed the latency profile of Go programs.
-
----
-
-## The Three Actors: G, M, and P
-
-The simplest accurate summary of the scheduler is this:
-
-- `G` is a goroutine: the logical unit of execution.
-- `M` is a machine: an operating system thread managed by the runtime.
-- `P` is a processor: a scheduling token with resources required to execute Go code.
-
-Most confusion disappears once `P` is understood correctly. A `P` is not a CPU core. It is the runtime context an `M` needs in order to run Go code: run queue, allocator caches, and other scheduler-local state.
-
-That is why an `M` can exist without actively executing Go code, and why the number of active `P`s is controlled by `GOMAXPROCS`.
-
-If `GOMAXPROCS=4`, the runtime can execute Go code on at most four `P`s at once, even if more goroutines are runnable.
-
----
-
-## A Runnable Goroutine's Journey
-
-When a goroutine becomes runnable, the scheduler tries to keep it close to the place where it was created or resumed.
-
-The usual path looks like this:
-
-1. the goroutine is placed on a local run queue attached to a `P`,
-2. an `M` holding that `P` executes it,
-3. if it blocks, yields, or finishes, the scheduler picks another runnable goroutine.
-
-Locality matters here. Per-`P` queues reduce contention compared with a single global queue, and they improve cache behavior because work tends to stay near the thread that recently touched it.
-
-The global queue still exists, but it is not the preferred path. It acts more like a coordination point and overflow mechanism.
-
----
-
-## Seeing the Scheduler in Action
-
-Start with a small CPU-bound program:
-
-```go
-package main
-
-import (
-	"fmt"
-	"runtime"
-	"sync"
-	"time"
-)
-
-func worker(id int, wg *sync.WaitGroup) {
-	defer wg.Done()
-
-	var sum uint64
-	for i := 0; i < 40_000_000; i++ {
-		sum += uint64(i ^ id)
-	}
-
-	fmt.Println("worker", id, "sum", sum)
-}
-
-func main() {
-	runtime.GOMAXPROCS(2)
-
-	var wg sync.WaitGroup
-	start := time.Now()
-
-	for i := 0; i < 6; i++ {
-		wg.Add(1)
-		go worker(i, &wg)
-	}
-
-	wg.Wait()
-	fmt.Println("elapsed:", time.Since(start))
-}
-```
-
-Run it with scheduler tracing enabled:
-
-```bash
-GODEBUG=schedtrace=1000,scheddetail=1 go run main.go
-```
-
-On Windows PowerShell, use:
-
-```powershell
-$env:GODEBUG="schedtrace=1000,scheddetail=1"
-go run main.go
-```
-
-This produces periodic scheduler snapshots. The exact formatting changes across Go releases, but the useful signals are stable:
-
-- number of processors (`P`s),
-- number of threads (`M`s),
-- runnable goroutines,
-- local queue lengths,
-- idle vs active scheduler state.
-
-You are not looking for a single magic number. You are trying to correlate your workload with runtime behavior.
-
----
-
-## Work Stealing: Why Idle P's Do Not Stay Idle for Long
-
-Per-`P` run queues are great for locality, but they create an obvious risk: imbalance. One `P` can have plenty of work while another goes idle.
-
-That is where work stealing enters.
-
-When a `P` runs out of local work, the scheduler does not immediately give up and sleep the thread. It first tries to steal runnable goroutines from another `P`'s queue. This keeps CPUs busy without turning every scheduling operation into a global lock contention event.
-
-You can observe the effect by increasing asymmetry in the previous program:
-
-```go
-package main
-
-import (
-	"runtime"
-	"sync"
-)
-
-func heavy(n int) uint64 {
-	var sum uint64
-	for i := 0; i < n; i++ {
-		sum += uint64(i*i + i)
-	}
-	return sum
-}
-
-func main() {
-	runtime.GOMAXPROCS(2)
-
-	var wg sync.WaitGroup
-	jobs := []int{100_000_000, 5_000_000, 100_000_000, 5_000_000, 100_000_000, 5_000_000}
-
-	for _, n := range jobs {
-		wg.Add(1)
-		go func(n int) {
-			defer wg.Done()
-			_ = heavy(n)
-		}(n)
-	}
-
-	wg.Wait()
-}
-```
-
-Run it with the same `schedtrace` settings and watch how runnable work gets redistributed. Work stealing is one of the key reasons Go handles bursty fan-out patterns well without requiring you to manually partition tasks by thread.
-
----
-
-## What Happens During Blocking Syscalls
-
-A scheduler that only handled CPU-bound work would be easy. Real systems block.
-
-If a goroutine enters a blocking syscall, the runtime must preserve overall progress. The critical design rule is this: a blocked thread must not take a `P` out of circulation longer than necessary.
-
-Conceptually, the runtime does the following:
-
-1. a goroutine enters a syscall on an `M`,
-2. if that syscall blocks, the `M` may release its `P`,
-3. another `M` can pick up that `P` and continue running Go code,
-4. when the syscall returns, the original goroutine becomes runnable again and is rescheduled.
-
-That handoff is one of the reasons Go can keep making forward progress even when some goroutines are blocked in the operating system.
-
-A practical demonstration is to mix CPU-bound work with socket I/O. Use this small program:
-
-```go
-package main
-
-import (
-	"io"
-	"log"
-	"net"
-	"runtime"
-	"sync"
-	"time"
-)
-
-func cpuWorker(wg *sync.WaitGroup) {
-	defer wg.Done()
-	var x uint64
-	for i := 0; i < 150_000_000; i++ {
-		x += uint64(i)
-	}
-	_ = x
-}
-
-func ioWorker(wg *sync.WaitGroup, addr string) {
-	defer wg.Done()
-	conn, err := net.Dial("tcp", addr)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer conn.Close()
-
-	_, _ = io.WriteString(conn, "ping")
-	buf := make([]byte, 4)
-	_, _ = io.ReadFull(conn, buf)
-}
-
-func main() {
-	runtime.GOMAXPROCS(2)
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer ln.Close()
-
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				time.Sleep(2 * time.Second)
-				_, _ = c.Write([]byte("pong"))
-			}(conn)
-		}
-	}()
-
-	var wg sync.WaitGroup
-	wg.Add(3)
-	go cpuWorker(&wg)
-	go cpuWorker(&wg)
-	go ioWorker(&wg, ln.Addr().String())
-	wg.Wait()
-}
-```
-
-Run it again with `schedtrace`. The socket-based goroutine will spend time waiting, but the CPU-bound goroutines should continue to make progress. In practice, the networking path is often integrated with the runtime netpoller rather than behaving like an arbitrary raw blocking syscall, but it illustrates the central scheduling principle: blocked work must not stall unrelated runnable goroutines.
-
----
-
-## Preemption: From Cooperative to Asynchronous
-
-For a long time, Go relied primarily on cooperative safe points for scheduling. That meant a goroutine generally had to reach a function call, channel operation, blocking point, or another runtime-managed transition before the scheduler could reliably regain control.
-
-That design worked, but it had a weakness: tight CPU loops with no safe points could delay scheduling fairness and garbage collection assistance.
-
-Modern Go added asynchronous preemption to address this. The runtime can now interrupt running goroutines at more points, which dramatically improves scheduler responsiveness in pathological CPU-bound loops.
-
-Try this program:
-
-```go
-package main
-
-import (
-	"fmt"
-	"runtime"
-	"time"
-)
-
-func busy() {
-	var x uint64
-	for {
-		x++
-		if x == 0 {
-			fmt.Println("impossible")
-		}
-	}
-}
-
-func main() {
-	runtime.GOMAXPROCS(1)
-	go busy()
-
-	ticker := time.NewTicker(200 * time.Millisecond)
-	defer ticker.Stop()
-
-	for i := 0; i < 5; i++ {
-		<-ticker.C
-		fmt.Println("main still making progress", i)
-	}
-}
-```
-
-On modern Go, `main` should keep printing. That is the practical consequence of asynchronous preemption: a runaway CPU loop no longer monopolizes the scheduler as easily as it once could.
-
-If you want to inspect the effect in more detail, combine the program with scheduler trace output:
-
-```bash
-GODEBUG=schedtrace=1000,scheddetail=1 go run main.go
-```
-
----
-
-## Why This Matters in Real Systems
-
-The scheduler is not just runtime trivia. It directly affects throughput, tail latency, and the way Go services behave under mixed workloads.
-
-Three engineering consequences show up often:
-
-- CPU-bound goroutines can starve others if you misunderstand safe points and preemption.
-- Excessive blocking work changes the balance between available `P`s and useful progress.
-- Scheduler-local queues mean locality and batching patterns can visibly affect performance.
-
-If you care about latency under load, the scheduler is part of your application architecture whether you acknowledge it or not.
-
----
-
-## Illustration Brief for the Design Pass
-
-### 1. The GMP Architecture Map
-
-Show three lanes labeled `G`, `M`, and `P`. Each `P` should have a local run queue. `M`s attach to `P`s, and `G`s move through queues into execution. The design should make it visually obvious that `P` is the scarce scheduling resource, not `G`.
-
-### 2. Local Queue and Work Stealing Flow
-
-Draw two `P`s side by side. One has a full queue; the other is empty. Add arrows showing the idle `P` attempting to steal work from the busy one. Include a smaller arrow toward the global queue to show that it exists but is not the default fast path.
-
-### 3. Blocking Syscall Handoff
-
-Create a four-step timeline:
-
-1. `G1` runs on `M1` with `P1`.
-2. `G1` enters a blocking syscall.
-3. `P1` is detached and handed to `M2`.
-4. `G2` continues on `M2` with `P1` while `M1` remains blocked.
-
-This diagram should emphasize that progress continues because the `P` is not trapped behind the blocked thread.
-
-### 4. Cooperative vs Asynchronous Preemption
-
-Use a split-panel design. The left panel shows a tight loop delaying scheduler intervention until a safe point. The right panel shows the runtime interrupting execution asynchronously and allowing another goroutine to run. Add a short label about improved fairness and latency.
-
----
-
-## Closing Thought
-
-The GMP scheduler is the mechanism that turns goroutines from a pleasant language feature into a practical systems programming tool.
-
-Once you understand `G`, `M`, `P`, work stealing, syscalls, and preemption as one coherent design, Go's concurrency behavior stops feeling magical and starts feeling inspectable.
-
-In the next article, we move from scheduling to polymorphism: how interfaces are represented in memory, how method dispatch works at runtime, and when the compiler can turn a dynamic call back into a static one.
-
----
-
-## Series Navigation
-
-- [Series Index](/posts/go-runtime-series-index)
-- Previous: [Part 1 - Memory Management in Go: The Trip to Assembly and Escape Analysis](/posts/go-memory-escape-analysis)
-- Next: [Part 3 - Go Interfaces Under the Hood: iTables, iface, eface, and Devirtualization](/posts/go-interfaces-itables-devirtualization)
+In Part 3, we will move from scheduling to dispatch: how Go represents interfaces in memory, how method tables drive dynamic calls, and when the compiler can eliminate the dynamic dispatch entirely.
